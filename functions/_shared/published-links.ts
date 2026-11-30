@@ -5,7 +5,10 @@ import type { PublishedPost } from "./instagram";
 // 1. Primero por el comienzo del copy (sin marcas como [ES] o [REVISAR]),
 //    dentro de las dos semanas de la fecha de salida.
 // 2. Si el copy no alcanza, por el día de salida: solo si ese día hay una única
-//    pieza de feed de Instagram sin link.
+//    pieza de feed de Instagram sin link, y ya aprobada, programada o publicada.
+//    Una pieza en revisión no se empareja por día: si no, un post real (por
+//    ejemplo, una pieza anterior o una colaboración) quedaba escondido detrás
+//    de esa propuesta y hasta se la marcaba como publicada.
 // Ante la duda (dos piezas posibles) no empareja: el link se carga a mano.
 
 export type LinkCandidate = {
@@ -24,6 +27,7 @@ const TIME_ZONE = "America/Argentina/Buenos_Aires";
 const TEXT_LENGTH = 40;
 const MIN_TEXT = 20;
 const WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+const READY = new Set(["approved", "scheduled", "published"]);
 
 export function permalinkKey(url: string | null | undefined) {
   return (url ?? "").split("?")[0].replace(/\/+$/, "").replace(/^https?:\/\/(www\.)?/, "").toLowerCase();
@@ -71,7 +75,7 @@ export function matchPublishedPosts(posts: PublishedPost[], items: LinkCandidate
         return length >= MIN_TEXT && itemText.slice(0, length) === postText.slice(0, length);
       })
       : [];
-    if (!matches.length) matches = near.filter((item) => dayOf(item.scheduled_at as string) === dayOf(post.timestamp));
+    if (!matches.length) matches = near.filter((item) => READY.has(item.status) && dayOf(item.scheduled_at as string) === dayOf(post.timestamp));
     if (matches.length !== 1) continue;
 
     const [item] = matches;

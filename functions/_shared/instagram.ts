@@ -15,7 +15,11 @@ const FACEBOOK_GRAPH = "https://graph.facebook.com";
 const DEFAULT_ACCOUNT_ID = "";
 const FEED_TTL_MS = 3 * 60 * 60 * 1000;
 const REFRESH_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
-const LIMIT = 12;
+// Posts que se leen: alcanza para varias filas del perfil y para comparar
+// piezas nuevas con lo ya publicado. Instagram entrega de a 25 por página.
+const MAX_POSTS = 36;
+const PAGE_SIZE = 25;
+const MAX_PAGES = 3;
 
 type InstagramMedia = {
   id: string;
@@ -103,7 +107,7 @@ export async function loadInstagramPosts(env: PlannerEnv, maxAgeMs = FEED_TTL_MS
 
   const token = (await currentToken(env, store)) ?? "";
   const fields = "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp";
-  const query = `fields=${fields}&limit=${LIMIT}&access_token=${encodeURIComponent(token)}`;
+  const query = `fields=${fields}&limit=${PAGE_SIZE}&access_token=${encodeURIComponent(token)}`;
   const accountId = env.INSTAGRAM_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
 
   // Según cómo se generó, el token sirve en la API de Instagram o en la de
@@ -151,8 +155,18 @@ export async function loadInstagramPosts(env: PlannerEnv, maxAgeMs = FEED_TTL_MS
         : "Instagram no respondió; se muestran los últimos posts guardados.",
     };
   }
-  const { data } = await response.json() as { data: InstagramMedia[] };
-  const posts = data.map(toPost).filter((post): post is PublishedPost => Boolean(post));
+  // Se siguen las páginas siguientes hasta juntar MAX_POSTS. Si una página
+  // falla, se usa lo que ya se leyó.
+  type Page = { data?: InstagramMedia[]; paging?: { next?: string } };
+  let page = await response.json() as Page;
+  const media: InstagramMedia[] = [...(page.data ?? [])];
+  for (let pages = 1; pages < MAX_PAGES && media.length < MAX_POSTS && page.paging?.next; pages++) {
+    const next = await fetch(page.paging.next).catch(() => null);
+    if (!next?.ok) break;
+    page = await next.json() as Page;
+    media.push(...(page.data ?? []));
+  }
+  const posts = media.slice(0, MAX_POSTS).map(toPost).filter((post): post is PublishedPost => Boolean(post));
   await store.set("instagram_feed", { fetchedAt: Date.now(), posts } satisfies StoredFeed);
   return { connected: true, posts };
 }
