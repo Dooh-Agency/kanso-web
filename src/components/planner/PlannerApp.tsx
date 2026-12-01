@@ -43,6 +43,11 @@ type Item = {
 // Post ya publicado en Instagram, leído con la API de solo lectura.
 type PublishedPost = { id: string; type: "image" | "video" | "carousel"; imageUrl: string; permalink: string; timestamp: string; caption: string };
 
+// Código de un post de Instagram, con o sin la cuenta en el link.
+function shortcode(url: string | null) {
+  return (url ?? "").match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/)?.[1] ?? "";
+}
+
 // Para no repetir un post que ya figura en la grilla con su “URL publicada”.
 function permalinkKey(url: string | null) {
   return (url ?? "").split("?")[0].replace(/\/+$/, "").replace(/^https?:\/\/(www\.)?/, "").toLowerCase();
@@ -166,6 +171,8 @@ export default function PlanificadorRedes() {
   const [published, setPublished] = useState<PublishedPost[]>([]);
   const [instagramNotice, setInstagramNotice] = useState("");
   const [instagramConnected, setInstagramConnected] = useState(false);
+  // Portadas de las colaboraciones (posts de otras cuentas cargados en la grilla), por código de post.
+  const [collabCovers, setCollabCovers] = useState<Record<string, string>>({});
 
   // Cloudflare Access protege la página y la API: la sesión viaja en su cookie.
   const load = useCallback(async () => {
@@ -184,8 +191,10 @@ export default function PlanificadorRedes() {
     setLoading(false);
     // Los posts publicados completan el feed; si fallan, el planificador sigue funcionando.
     const instagram = await fetch("/api/planner/instagram", { cache: "no-store" }).catch(() => null);
-    const feed = instagram?.ok ? await instagram.json().catch(() => null) as { connected: boolean; posts: PublishedPost[]; error?: string } | null : null;
+    const feed = instagram?.ok ? await instagram.json().catch(() => null) as { connected: boolean; posts: PublishedPost[]; collabs?: PublishedPost[]; collabErrors?: string[]; error?: string } | null : null;
     setPublished(feed?.posts ?? []);
+    setCollabCovers(Object.fromEntries((feed?.collabs ?? []).map((post) => [shortcode(post.permalink), post.imageUrl])));
+    if (feed?.collabErrors?.length) console.warn("Colaboraciones de Instagram:", feed.collabErrors);
     setInstagramConnected(Boolean(feed?.connected));
     setInstagramNotice(!feed ? "No fue posible leer los posts publicados de Instagram." : !feed.connected ? "Los posts ya publicados aparecen acá cuando se conecta Instagram (ver SETUP del planificador)." : feed.error ?? "");
   }, []);
@@ -316,6 +325,9 @@ export default function PlanificadorRedes() {
     // Una portada no reemplaza al video: se usa como poster para conservar el play.
     if (asset?.asset_type === "video") return <Media asset={asset} alt={`Vista previa de ${item.project}`} poster={item.previewUrl} controls={controls} cover={cover} />;
     if (item.previewUrl) return <img src={item.previewUrl} alt={`Vista previa de ${item.project}`} className="h-full w-full object-cover" />;
+    // Colaboración sin imagen en Drive: la portada del post en la cuenta que lo publicó.
+    const collabCover = !asset ? collabCovers[shortcode(item.published_url)] : "";
+    if (collabCover) return <img src={collabCover} alt={`Vista previa de ${item.project}`} referrerPolicy="no-referrer" className="h-full w-full object-cover" />;
     if (asset) return <Media asset={asset} alt={`Vista previa de ${item.project}`} controls={controls} />;
     return <div className="flex h-full w-full flex-col justify-between bg-[#e9ecee] p-5 text-ink/55"><span className="text-[10px] font-bold uppercase tracking-[.16em]">Sin asset</span><p className="text-base leading-tight">{item.title}</p></div>;
   }

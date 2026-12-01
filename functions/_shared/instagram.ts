@@ -170,3 +170,103 @@ export async function loadInstagramPosts(env: PlannerEnv, maxAgeMs = FEED_TTL_MS
   await store.set("instagram_feed", { fetchedAt: Date.now(), posts } satisfies StoredFeed);
   return { connected: true, posts };
 }
+
+// Colaboraciones: posts que publicó otra cuenta e invitó a @kanso.ar. Se ven en
+// el perfil, pero /media no los devuelve. Se cargan a mano en la grilla con su
+// “URL publicada” (instagram.com/<cuenta>/p/<código>/) y la imagen se busca en la
+// cuenta que los publicó con Business Discovery de la API de Meta, que lee los
+// posts públicos de otra cuenta profesional. Necesita un token de Facebook
+// (usuario del sistema) y el ID de la cuenta de Instagram de KANSO.
+
+const OWN_USERNAME = "kanso.ar";
+const DISCOVERY_PAGES = 4;
+const DISCOVERY_FIELDS = "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp";
+
+/** Código del post (lo que va después de /p/ o /reel/), igual con o sin la cuenta en el link. */
+export function shortcode(url: string | null | undefined) {
+  return (url ?? "").match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/)?.[1] ?? "";
+}
+
+/** Cuenta que publicó el post según su link, si el link la incluye. */
+export function linkOwner(url: string | null | undefined) {
+  const owner = (url ?? "").match(/instagram\.com\/([A-Za-z0-9._]+)\/(?:p|reel|reels|tv)\//)?.[1]?.toLowerCase() ?? "";
+  return owner === OWN_USERNAME ? "" : owner;
+}
+
+type StoredCollabs = { fetchedAt: number; key: string; posts: PublishedPost[] };
+export type CollabFeed = { posts: PublishedPost[]; errors: string[] };
+
+async function businessAccountId(env: PlannerEnv, store: Awaited<ReturnType<typeof settings>>, token: string) {
+  const configured = env.INSTAGRAM_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
+  if (configured) return configured;
+  const saved = await store.get<string>("instagram_business_id");
+  if (saved) return saved;
+  const pages = await fetch(`${FACEBOOK_GRAPH}/me/accounts?fields=instagram_business_account&access_token=${encodeURIComponent(token)}`).catch(() => null);
+  const body = pages?.ok ? await pages.json() as { data?: { instagram_business_account?: { id: string } }[] } : null;
+  const id = body?.data?.find((page) => page.instagram_business_account)?.instagram_business_account?.id ?? "";
+  if (id) await store.set("instagram_business_id", id);
+  return id;
+}
+
+type DiscoveryPage = { business_discovery?: { media?: { data?: InstagramMedia[]; paging?: { cursors?: { after?: string } } } }; error?: { message?: string } };
+
+/** Portadas de las colaboraciones cargadas en la grilla. Usa lo guardado en D1 si tiene menos de maxAgeMs. */
+export async function loadCollabPosts(env: PlannerEnv, links: string[], maxAgeMs = FEED_TTL_MS): Promise<CollabFeed> {
+  const wanted = new Map<string, Set<string>>();
+  for (const link of links) {
+    const owner = linkOwner(link);
+    const code = shortcode(link);
+    if (!owner || !code) continue;
+    if (!wanted.has(owner)) wanted.set(owner, new Set());
+    wanted.get(owner)?.add(code);
+  }
+  if (!wanted.size || !env.INSTAGRAM_ACCESS_TOKEN?.trim()) return { posts: [], errors: [] };
+
+  const key = [...wanted].map(([owner, codes]) => `${owner}:${[...codes].sort().join(",")}`).sort().join("|");
+  const store = await settings(env);
+  const cached = await store.get<StoredCollabs>("instagram_collabs");
+  if (cached && cached.key === key && Date.now() - cached.fetchedAt < maxAgeMs) return { posts: cached.posts, errors: [] };
+
+  const token = (await currentToken(env, store)) ?? "";
+  const accountId = await businessAccountId(env, store, token);
+  if (!accountId) return { posts: cached?.posts ?? [], errors: ["Falta el ID de la cuenta de Instagram de KANSO (INSTAGRAM_ACCOUNT_ID) para leer las colaboraciones."] };
+
+  const posts: PublishedPost[] = [];
+  const errors: string[] = [];
+  // Si Meta no acepta la portada de los videos (thumbnail_url) en esta consulta, se pide sin ella.
+  let fields = DISCOVERY_FIELDS;
+  for (const [owner, codes] of wanted) {
+    const pending = new Set(codes);
+    let after = "";
+    for (let page = 0; page < DISCOVERY_PAGES && pending.size; page++) {
+      const request = async () => {
+        const media = `media.limit(50)${after ? `.after(${after})` : ""}{${fields}}`;
+        const url = `${FACEBOOK_GRAPH}/${accountId}?fields=${encodeURIComponent(`business_discovery.username(${owner}){${media}}`)}&access_token=${encodeURIComponent(token)}`;
+        const response = await fetch(url).catch(() => null);
+        return { response, body: await response?.json().catch(() => null) as DiscoveryPage | null };
+      };
+      let { response, body } = await request();
+      if (!response?.ok && fields.includes("thumbnail_url") && /thumbnail_url/.test(body?.error?.message ?? "")) {
+        fields = fields.replace(",thumbnail_url", "");
+        ({ response, body } = await request());
+      }
+      if (!response?.ok || !body?.business_discovery) {
+        errors.push(`@${owner}: ${body?.error?.message ?? "Instagram no respondió"}`);
+        break;
+      }
+      for (const item of body.business_discovery.media?.data ?? []) {
+        const code = shortcode(item.permalink);
+        if (!pending.has(code)) continue;
+        const post = toPost(item);
+        if (post) posts.push(post);
+        pending.delete(code);
+      }
+      after = body.business_discovery.media?.paging?.cursors?.after ?? "";
+      if (!after) break;
+    }
+  }
+  // Si Meta falla, se siguen mostrando las portadas de la última lectura buena.
+  if (errors.length && !posts.length) return { posts: cached?.posts ?? [], errors };
+  await store.set("instagram_collabs", { fetchedAt: Date.now(), key, posts } satisfies StoredCollabs);
+  return { posts, errors };
+}
